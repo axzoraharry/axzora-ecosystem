@@ -23,6 +23,44 @@ export type EcosystemEntry = {
   facts: string[];
 };
 
+export type EndpointConfig = {
+  id: string;
+  label: string;
+  url: string;
+  pick: (data: unknown) => string | null;
+};
+
+export type OtaManifestInfo = {
+  version: string;
+  code: string | null;
+  sha256: string | null;
+};
+
+export function parseOtaManifest(data: unknown): OtaManifestInfo | null {
+  if (!data || typeof data !== "object") return null;
+  const manifest = data as Record<string, unknown>;
+  const rawVersion = manifest.versionName ?? manifest.version;
+  if (typeof rawVersion !== "string" && typeof rawVersion !== "number") {
+    return null;
+  }
+  const version = String(rawVersion).trim();
+  if (!version) return null;
+
+  const rawCode = manifest.versionCode ?? manifest.code;
+  const code =
+    typeof rawCode === "string" || typeof rawCode === "number"
+      ? String(rawCode).trim() || null
+      : null;
+
+  const rawSha = manifest.sha256;
+  const sha256 =
+    typeof rawSha === "string" && rawSha.trim().length > 0
+      ? rawSha.trim()
+      : null;
+
+  return { version, code, sha256 };
+}
+
 export const REPO_BASE = "https://github.com/axzoraharry";
 
 export const ecosystem: EcosystemEntry[] = [
@@ -38,7 +76,7 @@ export const ecosystem: EcosystemEntry[] = [
     health: "https://axzora-server-k39z.onrender.com/update/check",
     healthLabel: "OTA manifest",
     accent: "from-violet-500/20 to-fuchsia-500/10",
-    facts: ["versionCode 210", "minSdk 26", "targetSdk 34", "v2 + v3 signed"],
+    facts: ["live OTA channel", "minSdk 26", "targetSdk 34", "v2 + v3 signed"],
   },
   {
     id: "server",
@@ -106,19 +144,16 @@ export const ecosystem: EcosystemEntry[] = [
   },
 ];
 
-export const endpoints = [
+export const endpoints: readonly EndpointConfig[] = [
   {
     id: "ota",
     label: "OTA manifest",
     url: "https://axzora-server-k39z.onrender.com/update/check",
     /** Pull a version string out of a manifest-shaped response. */
     pick: (data: unknown): string | null => {
-      if (!data || typeof data !== "object") return null;
-      const manifest = data as Record<string, unknown>;
-      const version = manifest.versionName ?? manifest.version;
-      const code = manifest.versionCode ?? manifest.code;
-      if (!version) return null;
-      return code ? `${String(version)} (${String(code)})` : String(version);
+      const info = parseOtaManifest(data);
+      if (!info) return null;
+      return info.code ? `${info.version} (${info.code})` : info.version;
     },
   },
   {
@@ -133,11 +168,11 @@ export const endpoints = [
       return `${String(body.version ?? "ok")}${rooms}`;
     },
   },
-] as const;
+];
 
 export const numbers = [
-  { label: "Apps shipped", value: "6" },
-  { label: "APK channel", value: "210" },
-  { label: "Green tests", value: "269" },
-  { label: "Repos", value: "227" },
-];
+  { id: "apps", label: "Apps shipped", value: "6" },
+  { id: "channel", label: "OTA channel", value: "live" },
+  { id: "tests", label: "Green tests", value: "269" },
+  { id: "repos", label: "Repos", value: "227" },
+] as const;

@@ -8,7 +8,15 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
-import { ecosystem, endpoints, numbers, REPO_BASE } from "@/data/ecosystem";
+import {
+  ecosystem,
+  endpoints,
+  numbers,
+  parseOtaManifest,
+  REPO_BASE,
+  type EndpointConfig,
+  type OtaManifestInfo,
+} from "@/data/ecosystem";
 import { useProbe, type Probe } from "@/hooks/useProbe";
 import { cn } from "@/lib/utils";
 import {
@@ -23,7 +31,7 @@ import {
   Smartphone,
   Terminal,
 } from "lucide-react";
-import { useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 
 const statusStyles: Record<Probe["status"], string> = {
   loading: "bg-muted text-muted-foreground",
@@ -41,7 +49,7 @@ const statusText: Record<Probe["status"], string> = {
 
 function StatusDot({ probe }: { probe: Probe }) {
   return (
-    <Badge variant="outline" className={cn("gap-1.5 font-medium", statusStyles[probe.status])}>
+    <Badge variant="outline" className={cn("shrink-0 gap-1.5 font-medium", statusStyles[probe.status])}>
       <span
         className={cn(
           "h-1.5 w-1.5 rounded-full",
@@ -59,9 +67,29 @@ function StatusDot({ probe }: { probe: Probe }) {
   );
 }
 
-function LiveStrip() {
-  const ota = useProbe(endpoints[0].url, endpoints[0].pick);
-  const ludo = useProbe(endpoints[1].url, endpoints[1].pick);
+function EndpointProbeItem({
+  endpoint,
+  refreshKey,
+  onProbeChange,
+}: {
+  endpoint: EndpointConfig;
+  refreshKey: number;
+  onProbeChange?: (id: string, probe: Probe) => void;
+}) {
+  const probe = useProbe(endpoint.url, endpoint.pick, 60_000, refreshKey);
+
+  useEffect(() => {
+    onProbeChange?.(endpoint.id, probe);
+  }, [endpoint.id, probe, onProbeChange]);
+
+  return <EndpointRow label={endpoint.label} probe={probe} />;
+}
+
+function LiveStrip({
+  onProbeChange,
+}: {
+  onProbeChange?: (id: string, probe: Probe) => void;
+}) {
   const [nonce, setNonce] = useState(0);
 
   return (
@@ -71,14 +99,26 @@ function LiveStrip() {
           <Radio className="h-4 w-4 text-primary" />
           Live endpoints
         </div>
-        <Button size="sm" variant="ghost" onClick={() => setNonce(nonce + 1)} className="h-7 gap-1 text-xs">
+        <Button
+          type="button"
+          size="sm"
+          variant="ghost"
+          onClick={() => setNonce((n) => n + 1)}
+          className="h-7 gap-1 text-xs"
+        >
           <RefreshCw className="h-3 w-3" />
           recheck
         </Button>
       </div>
-      <div className="grid gap-3 sm:grid-cols-2" key={nonce}>
-        <EndpointRow label={endpoints[0].label} probe={ota} />
-        <EndpointRow label={endpoints[1].label} probe={ludo} />
+      <div className="grid gap-3 sm:grid-cols-2">
+        {endpoints.map((endpoint) => (
+          <EndpointProbeItem
+            key={endpoint.id}
+            endpoint={endpoint}
+            refreshKey={nonce}
+            onProbeChange={onProbeChange}
+          />
+        ))}
       </div>
     </div>
   );
@@ -86,7 +126,7 @@ function LiveStrip() {
 
 function EndpointRow({ label, probe }: { label: string; probe: Probe }) {
   return (
-    <div className="flex items-center justify-between gap-3 rounded-xl border bg-background/40 px-3 py-2">
+    <div className="flex min-w-0 items-center justify-between gap-3 rounded-xl border bg-background/40 px-3 py-2">
       <div className="min-w-0">
         <div className="truncate text-xs font-medium">{label}</div>
         <div className="truncate text-[11px] text-muted-foreground">
@@ -99,6 +139,47 @@ function EndpointRow({ label, probe }: { label: string; probe: Probe }) {
 }
 
 const Index = () => {
+  const [otaProbe, setOtaProbe] = useState<Probe | null>(null);
+
+  const handleProbeChange = useCallback((id: string, probe: Probe) => {
+    if (id === "ota") {
+      setOtaProbe(probe);
+    }
+  }, []);
+
+  const otaInfo: OtaManifestInfo | null =
+    otaProbe?.status === "online" ? parseOtaManifest(otaProbe.data) : null;
+
+  const metricItems = numbers.map((n) => {
+    if (n.id !== "channel") {
+      return n;
+    }
+    if (otaInfo) {
+      return {
+        ...n,
+        value: otaInfo.version,
+        label: otaInfo.code ? `OTA · code ${otaInfo.code}` : "OTA live",
+      };
+    }
+    if (otaProbe?.status === "loading" || otaProbe === null) {
+      return { ...n, value: "…", label: "OTA channel" };
+    }
+    return {
+      ...n,
+      value: otaProbe.status === "missing" ? "n/a" : "offline",
+      label: "OTA channel",
+    };
+  });
+
+  const installSnippet = [
+    "# verify before installing",
+    `sha256sum AxzoraOS-${otaInfo?.version ?? "latest"}.apk`,
+    otaInfo?.sha256
+      ? `# ${otaInfo.sha256}`
+      : "# compare SHA-256 against the GitHub release notes",
+    "# cert F9276561…90456 (v2 + v3)",
+  ].join("\n");
+
   return (
     <div className="min-h-screen bg-background text-foreground">
       {/* ambient background */}
@@ -177,17 +258,19 @@ const Index = () => {
 
         {/* numbers */}
         <section className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-          {numbers.map((n) => (
-            <div key={n.label} className="rounded-xl border bg-card/60 p-3 backdrop-blur">
-              <div className="text-2xl font-semibold tabular-nums">{n.value}</div>
-              <div className="text-[11px] uppercase tracking-wide text-muted-foreground">{n.label}</div>
+          {metricItems.map((n) => (
+            <div key={n.id} className="min-w-0 rounded-xl border bg-card/60 p-3 backdrop-blur">
+              <div className="truncate text-2xl font-semibold tabular-nums">{n.value}</div>
+              <div className="truncate text-[11px] uppercase tracking-wide text-muted-foreground">
+                {n.label}
+              </div>
             </div>
           ))}
         </section>
 
         {/* live */}
         <section className="mt-6">
-          <LiveStrip />
+          <LiveStrip onProbeChange={handleProbeChange} />
         </section>
 
         {/* cards */}
@@ -197,64 +280,76 @@ const Index = () => {
             <span className="text-xs text-muted-foreground">{ecosystem.length} entries</span>
           </div>
           <div className="grid gap-4 sm:grid-cols-2">
-            {ecosystem.map((entry) => (
-              <Card
-                key={entry.id}
-                className="group relative overflow-hidden border-border/70 bg-card/60 backdrop-blur transition-colors hover:border-primary/40"
-              >
-                <div className={cn("absolute inset-x-0 top-0 h-24 bg-gradient-to-b opacity-70", entry.accent)} />
-                <CardHeader className="relative">
-                  <div className="flex items-start justify-between gap-3">
-                    <div>
-                      <CardTitle className="text-base">{entry.name}</CardTitle>
-                      <CardDescription className="mt-0.5">{entry.tagline}</CardDescription>
+            {ecosystem.map((entry) => {
+              const facts =
+                entry.id === "axzoraos" && otaInfo
+                  ? [
+                      otaInfo.code
+                        ? `v${otaInfo.version} (code ${otaInfo.code})`
+                        : `v${otaInfo.version}`,
+                      ...entry.facts.slice(1),
+                    ]
+                  : entry.facts;
+
+              return (
+                <Card
+                  key={entry.id}
+                  className="group relative min-w-0 overflow-hidden border-border/70 bg-card/60 backdrop-blur transition-colors hover:border-primary/40"
+                >
+                  <div className={cn("absolute inset-x-0 top-0 h-24 bg-gradient-to-b opacity-70", entry.accent)} />
+                  <CardHeader className="relative">
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="min-w-0">
+                        <CardTitle className="text-base">{entry.name}</CardTitle>
+                        <CardDescription className="mt-0.5">{entry.tagline}</CardDescription>
+                      </div>
+                      <Badge variant="secondary" className="shrink-0 text-[10px] uppercase tracking-wide">
+                        {entry.kind}
+                      </Badge>
                     </div>
-                    <Badge variant="secondary" className="shrink-0 text-[10px] uppercase tracking-wide">
-                      {entry.kind}
-                    </Badge>
-                  </div>
-                </CardHeader>
-                <CardContent className="relative space-y-3">
-                  <p className="text-sm leading-relaxed text-muted-foreground">{entry.description}</p>
-                  <div className="flex flex-wrap gap-1.5">
-                    {entry.facts.map((fact) => (
-                      <span
-                        key={fact}
-                        className="rounded-md border bg-background/60 px-1.5 py-0.5 text-[10px] text-muted-foreground"
-                      >
-                        {fact}
-                      </span>
-                    ))}
-                  </div>
-                </CardContent>
-                <CardFooter className="relative justify-between pt-0">
-                  <a
-                    href={entry.repo}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="inline-flex items-center gap-1 text-xs font-medium text-muted-foreground hover:text-foreground"
-                  >
-                    <Github className="h-3.5 w-3.5" />
-                    source
-                  </a>
-                  <a
-                    href={entry.href}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="inline-flex items-center gap-1 text-xs font-medium hover:underline"
-                  >
-                    open
-                    <ArrowUpRight className="h-3.5 w-3.5" />
-                  </a>
-                </CardFooter>
-              </Card>
-            ))}
+                  </CardHeader>
+                  <CardContent className="relative space-y-3">
+                    <p className="text-sm leading-relaxed text-muted-foreground">{entry.description}</p>
+                    <div className="flex flex-wrap gap-1.5">
+                      {facts.map((fact) => (
+                        <span
+                          key={fact}
+                          className="rounded-md border bg-background/60 px-1.5 py-0.5 text-[10px] text-muted-foreground"
+                        >
+                          {fact}
+                        </span>
+                      ))}
+                    </div>
+                  </CardContent>
+                  <CardFooter className="relative justify-between pt-0">
+                    <a
+                      href={entry.repo}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1 text-xs font-medium text-muted-foreground hover:text-foreground"
+                    >
+                      <Github className="h-3.5 w-3.5" />
+                      source
+                    </a>
+                    <a
+                      href={entry.href}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1 text-xs font-medium hover:underline"
+                    >
+                      open
+                      <ArrowUpRight className="h-3.5 w-3.5" />
+                    </a>
+                  </CardFooter>
+                </Card>
+              );
+            })}
           </div>
         </section>
 
         {/* quick start */}
         <section className="mt-10 grid gap-4 sm:grid-cols-2">
-          <Card className="bg-card/60 backdrop-blur">
+          <Card className="min-w-0 bg-card/60 backdrop-blur">
             <CardHeader>
               <CardTitle className="flex items-center gap-2 text-base">
                 <Smartphone className="h-4 w-4 text-primary" />
@@ -268,15 +363,12 @@ const Index = () => {
                 in-app update dialog. Later versions arrive without leaving the app.
               </p>
               <pre className="overflow-x-auto rounded-lg border bg-background/70 p-3 text-[11px] leading-relaxed text-foreground">
-{`# verify before installing
-sha256sum AxzoraOS-18.18.apk
-# 1d0ae458d93dfdd04938b11d…
-# cert F9276561…90456 (v2 + v3)`}
+                {installSnippet}
               </pre>
             </CardContent>
           </Card>
 
-          <Card className="bg-card/60 backdrop-blur">
+          <Card className="min-w-0 bg-card/60 backdrop-blur">
             <CardHeader>
               <CardTitle className="flex items-center gap-2 text-base">
                 <Terminal className="h-4 w-4 text-primary" />
