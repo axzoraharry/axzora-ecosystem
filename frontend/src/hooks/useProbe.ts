@@ -1,46 +1,89 @@
 import { useEffect, useRef, useState } from "react";
+import {
+  evaluateProbeResponse,
+  type Probe,
+  type ProbePicker,
+  type Status,
+} from "@/lib/probe";
 
-export type Status = "loading" | "online" | "offline" | "missing";
-
-export type Probe = {
-  status: Status;
-  latencyMs: number | null;
-  detail: string | null;
-  checkedAt: number | null;
-};
+export type { Probe, ProbePicker, Status };
+export { evaluateProbeResponse };
 
 const TIMEOUT_MS = 8000;
 
+const LOADING_PROBE: Probe = {
+  status: "loading",
+  latencyMs: null,
+  detail: null,
+  checkedAt: null,
+};
+
+const MISSING_PROBE: Probe = {
+  status: "missing",
+  latencyMs: null,
+  detail: null,
+  checkedAt: null,
+};
+
 /**
  * Poll a JSON endpoint and report reachability, latency and a short detail
- * string. A 404 means "not deployed yet" rather than a failure, which is the
- * honest state for a service that has a render.yaml but no running instance.
+ * string. A 404/405 means "not deployed yet" rather than a failure, which is
+ * the honest state for a service that has a render.yaml but no running
+ * instance.
+ *
+ * Incrementing `refreshKey` aborts any in-flight request, resets the state to
+ * "loading", and triggers an immediate fresh fetch.
  */
 export function useProbe(
   url: string | undefined,
-  pick?: (data: unknown) => string | null,
-  intervalMs = 60_000
+  pick?: ProbePicker,
+  intervalMs = 60_000,
+  refreshKey = 0
 ): Probe {
-  const [probe, setProbe] = useState<Probe>({
-    status: url ? "loading" : "missing",
-    latencyMs: null,
-    detail: null,
-    checkedAt: null,
-  });
-  const pickRef = useRef(pick);
+  const [probe, setProbe] = useState<Probe>(() =>
+    url ? LOADING_PROBE : MISSING_PROBE
+  );
+  const pickRef = useRef<ProbePicker | undefined>(pick);
   pickRef.current = pick;
+  const seqRef = useRef(0);
 
   useEffect(() => {
     if (!url) {
-      setProbe({ status: "missing", latencyMs: null, detail: null, checkedAt: null });
+      seqRef.current += 1;
+      setProbe(MISSING_PROBE);
       return;
     }
 
     let cancelled = false;
+    let activeController: AbortController | null = null;
+    let activeTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const abortActive = () => {
+      if (activeTimer !== null) {
+        clearTimeout(activeTimer);
+        activeTimer = null;
+      }
+      if (activeController !== null) {
+        activeController.abort();
+        activeController = null;
+      }
+    };
+
+    setProbe(LOADING_PROBE);
 
     const run = async () => {
+      abortActive();
+      const runId = ++seqRef.current;
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
+      activeController = controller;
+      let timedOut = false;
+
+      const timer = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, TIMEOUT_MS);
+      activeTimer = timer;
+
       const started = performance.now();
       try {
         const response = await fetch(url, {
@@ -50,60 +93,62 @@ export function useProbe(
         });
         const latencyMs = Math.round(performance.now() - started);
 
-        if (response.status === 404 || response.status === 405) {
-          if (!cancelled) {
-            setProbe({
-              status: "missing",
-              latencyMs,
-              detail: "not deployed yet",
-              checkedAt: Date.now(),
-            });
-          }
+        const text =
+          response.status === 404 || response.status === 405
+            ? ""
+            : await response.text();
+
+        if (cancelled || runId !== seqRef.current) {
           return;
         }
 
-        const text = await response.text();
-        let parsed: unknown = null;
-        try {
-          parsed = JSON.parse(text);
-        } catch {
-          parsed = null;
+        setProbe(
+          evaluateProbeResponse({
+            ok: response.ok,
+            status: response.status,
+            text,
+            latencyMs,
+            checkedAt: Date.now(),
+            pick: pickRef.current,
+          })
+        );
+      } catch (error) {
+        if (cancelled || runId !== seqRef.current) {
+          return;
         }
 
-        if (!cancelled) {
-          setProbe({
-            status: response.ok ? "online" : "offline",
-            latencyMs,
-            detail: response.ok
-              ? (pickRef.current?.(parsed) ?? "ok")
-              : `HTTP ${response.status}`,
-            checkedAt: Date.now(),
-          });
-        }
-      } catch (error) {
-        if (!cancelled) {
-          setProbe({
-            status: "offline",
-            latencyMs: null,
-            detail:
-              error instanceof DOMException && error.name === "AbortError"
-                ? "timed out"
-                : "unreachable",
-            checkedAt: Date.now(),
-          });
-        }
+        const isTimeout =
+          timedOut ||
+          (error instanceof DOMException && error.name === "AbortError");
+        setProbe({
+          status: "offline",
+          latencyMs: null,
+          detail: isTimeout ? "timed out" : "unreachable",
+          checkedAt: Date.now(),
+        });
       } finally {
         clearTimeout(timer);
+        if (activeTimer === timer) {
+          activeTimer = null;
+        }
+        if (activeController === controller) {
+          activeController = null;
+        }
       }
     };
 
     void run();
-    const id = setInterval(run, intervalMs);
+    const id = setInterval(() => {
+      void run();
+    }, intervalMs);
+
     return () => {
       cancelled = true;
+      seqRef.current += 1;
       clearInterval(id);
+      abortActive();
     };
-  }, [url, intervalMs]);
+  }, [url, intervalMs, refreshKey]);
 
   return probe;
 }
